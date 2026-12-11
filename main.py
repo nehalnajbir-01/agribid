@@ -124,7 +124,7 @@ def logout(request: Request, response: Response):
     return {"message": "Logged out successfully"}
 
 # ==========================================
-# FEATURE 1 & 2: Regulation-Driven Bidding + Verification Gate
+# FEATURE 1, 2 & 5: Bidding, Verification Gate & Auto-Flagging
 # ==========================================
 class RuleRequest(BaseModel):
     crop_id: int
@@ -144,6 +144,10 @@ class InspectionRequest(BaseModel):
     verified_grade: str
     lot_group: str = ""
     remarks: str = ""
+
+class FlagUpdateRequest(BaseModel):
+    is_flagged: bool
+    flag_reason: str = ""
 
 @app.get("/api/crops-with-rules")
 def get_crops_with_rules(user=Depends(get_current_user)):
@@ -249,25 +253,62 @@ def place_bid(data: BidRequest, user=Depends(get_current_user)):
                 detail=f"Bid rejected by UNO rule! Allowed range: {min_allowed:.2f} to {max_allowed:.2f}"
             )
 
-        cur.execute("SELECT MAX(bid_amount) AS highest FROM Bid WHERE crop_id = %s", (data.crop_id,))
-        row = cur.fetchone()
-        highest = float(row["highest"]) if row["highest"] is not None else 0.0
+        # Get current highest bid and who placed it
+        cur.execute("""
+            SELECT bid_amount, buyer_id
+            FROM Bid
+            WHERE crop_id = %s
+            ORDER BY bid_amount DESC, bid_id DESC
+            LIMIT 1
+        """, (data.crop_id,))
+        top_bid = cur.fetchone()
+        highest = float(top_bid["bid_amount"]) if top_bid else 0.0
+        top_buyer_id = top_bid["buyer_id"] if top_bid else None
+
         if highest > 0 and data.bid_amount < round(highest + min_inc, 2):
             raise HTTPException(
                 status_code=400,
                 detail=f"Bid rejected! Minimum next bid is {highest + min_inc:.2f} (highest {highest:.2f} + increment {min_inc:.2f})"
             )
 
+        # FEATURE 5 AUTO-FLAGGING: Detect suspicious bidding patterns
+        reasons = []
+        if highest > 0 and min_inc > 0 and (data.bid_amount - highest) >= round(min_inc * 3, 2):
+            reasons.append(f"Abrupt price jump (+{data.bid_amount - highest:.2f}, >= 3x min increment)")
+        if top_buyer_id == user["user_id"]:
+            reasons.append("Consecutive self-bidding by same buyer")
+
+        cur.execute("""
+            SELECT COUNT(*) AS recent_count
+            FROM Bid
+            WHERE buyer_id = %s AND crop_id = %s
+              AND bid_time >= DATE_SUB(NOW(), INTERVAL 10 MINUTE)
+        """, (user["user_id"], data.crop_id))
+        if cur.fetchone()["recent_count"] >= 2:
+            reasons.append("Rapid bidding (3+ bids within 10 minutes)")
+
+        is_flagged = len(reasons) > 0
+        flag_reason = "; ".join(reasons) if is_flagged else None
+
         cur.execute(
-            "INSERT INTO Bid (buyer_id, crop_id, uno_id, bid_amount, is_flagged) VALUES (%s, %s, %s, %s, FALSE)",
-            (user["user_id"], data.crop_id, rule["uno_id"], data.bid_amount)
+            "INSERT INTO Bid (buyer_id, crop_id, uno_id, bid_amount, is_flagged, flag_reason) VALUES (%s, %s, %s, %s, %s, %s)",
+            (user["user_id"], data.crop_id, rule["uno_id"], data.bid_amount, is_flagged, flag_reason)
         )
+        audit_note = f"crop_id={data.crop_id}, amount={data.bid_amount}"
+        if is_flagged:
+            audit_note += f" [AUTO-FLAGGED: {flag_reason}]"
         cur.execute(
             "INSERT INTO AuditLog (user_id, action, table_name, new_value) VALUES (%s, %s, %s, %s)",
-            (user["user_id"], "PLACE_BID", "Bid", f"crop_id={data.crop_id}, amount={data.bid_amount}")
+            (user["user_id"], "PLACE_BID", "Bid", audit_note)
         )
         conn.commit()
-        return {"message": f"Bid of {data.bid_amount:.2f} accepted!"}
+
+        if is_flagged:
+            return {
+                "message": f"Bid of {data.bid_amount:.2f} recorded, but AUTO-FLAGGED for UNO review: {flag_reason}",
+                "is_flagged": True
+            }
+        return {"message": f"Bid of {data.bid_amount:.2f} accepted!", "is_flagged": False}
     finally:
         cur.close()
         conn.close()
@@ -323,6 +364,7 @@ def verify_crop(data: InspectionRequest, user=Depends(get_current_user)):
     finally:
         cur.close()
         conn.close()
+
 # ==========================================
 # FEATURE 4 (Member 2): Historical Price Comparison
 # ==========================================
@@ -386,4 +428,68 @@ def get_price_history(crop_id: int, user=Depends(get_current_user)):
     finally:
         cur.close()
         conn.close()
+
+# ==========================================
+# FEATURE 5 (Member 2): Suspicious Bid Monitoring & Manual Flagging
+# ==========================================
+@app.get("/api/bids")
+def list_bids(flagged_only: bool = False, user=Depends(get_current_user)):
+    conn = get_db()
+    cur = conn.cursor(dictionary=True)
+    try:
+        where_clause = "WHERE b.is_flagged = TRUE" if flagged_only else ""
+        cur.execute(f"""
+            SELECT b.bid_id,
+                   c.crop_name,
+                   c.unit,
+                   u.name AS buyer_name,
+                   b.bid_amount,
+                   DATE_FORMAT(b.bid_time, '%Y-%m-%d %H:%i') AS bid_time,
+                   b.is_flagged,
+                   COALESCE(b.flag_reason, '-') AS flag_reason
+            FROM Bid b
+            JOIN Crop_Category c ON b.crop_id = c.crop_id
+            JOIN `User` u ON b.buyer_id = u.user_id
+            {where_clause}
+            ORDER BY b.is_flagged DESC, b.bid_id DESC
+        """)
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+
+@app.patch("/api/bids/{bid_id}/flag")
+def update_bid_flag(bid_id: int, data: FlagUpdateRequest, user=Depends(get_current_user)):
+    if user["role"] != "UNO":
+        raise HTTPException(status_code=403, detail="Only UNO can flag or clear bids")
+
+    conn = get_db()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT bid_id, is_flagged, flag_reason FROM Bid WHERE bid_id = %s", (bid_id,))
+        existing = cur.fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Bid not found")
+
+        reason = (data.flag_reason.strip() or "Manually flagged by UNO") if data.is_flagged else None
+        cur.execute(
+            "UPDATE Bid SET is_flagged = %s, flag_reason = %s WHERE bid_id = %s",
+            (data.is_flagged, reason, bid_id)
+        )
+        cur.execute(
+            "INSERT INTO AuditLog (user_id, action, table_name, old_value, new_value) VALUES (%s, %s, %s, %s, %s)",
+            (
+                user["user_id"],
+                "UNO_FLAG_BID" if data.is_flagged else "UNO_CLEAR_FLAG",
+                "Bid",
+                f"bid_id={bid_id}, flagged={existing['is_flagged']}, reason={existing['flag_reason']}",
+                f"bid_id={bid_id}, flagged={data.is_flagged}, reason={reason}"
+            )
+        )
+        conn.commit()
+        return {"message": f"Bid #{bid_id} {'flagged' if data.is_flagged else 'cleared'} successfully."}
+    finally:
+        cur.close()
+        conn.close()
+
 app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")

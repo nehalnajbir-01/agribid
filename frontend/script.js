@@ -40,7 +40,7 @@ async function logout() {
 }
 
 // ==========================================
-// DASHBOARD: Features 1, 2 & 4
+// DASHBOARD: Features 1, 2, 4 & 5
 // ==========================================
 async function renderDashboard() {
   const panel = document.getElementById("rolePanel");
@@ -50,6 +50,16 @@ async function renderDashboard() {
       <table id="cropsTable"></table>
     </div>
     <div id="actionSection" class="section"></div>
+    <div class="section">
+      <h3>Feature 5: Suspicious Bid Flagging & Review</h3>
+      <label>
+        <input type="checkbox" id="flaggedOnlyCheck" onchange="loadBidsMonitor()">
+        Show Flagged Bids Only
+      </label>
+      <span id="flagSummary" style="margin-left: 12px;"></span>
+      <p id="flagMsg"></p>
+      <table id="bidsMonitorTable"></table>
+    </div>
     <div class="section">
       <h3>Feature 2: Krishi Officer Verification Records</h3>
       <table id="inspectionsTable"></table>
@@ -67,6 +77,7 @@ async function renderDashboard() {
   `;
 
   await loadCropsAndActions();
+  await loadBidsMonitor();
   await loadInspections();
   await loadPriceComparison();
 }
@@ -147,6 +158,89 @@ async function loadCropsAndActions() {
       <button onclick="submitInspection()">Verify & Unlock Crop</button>
       <p id="actionMsg"></p>
     `;
+  }
+}
+
+async function loadBidsMonitor() {
+  const flaggedOnly = document.getElementById("flaggedOnlyCheck").checked;
+  const res = await fetch(`/api/bids?flagged_only=${flaggedOnly}`);
+  const bids = await res.json();
+
+  const flaggedCount = bids.filter(b => b.is_flagged).length;
+  document.getElementById("flagSummary").innerHTML = flaggedCount > 0
+    ? `<b class="err">Flagged Bids: ${flaggedCount}</b>`
+    : `<span class="ok">No flagged bids</span>`;
+
+  const isUNO = currentUser.role === "UNO";
+  let rows = `
+    <tr>
+      <th>ID</th>
+      <th>Time</th>
+      <th>Crop</th>
+      <th>Buyer</th>
+      <th>Amount</th>
+      <th>Status</th>
+      <th>Flag Reason</th>
+      ${isUNO ? "<th>UNO Action</th>" : ""}
+    </tr>
+  `;
+
+  if (bids.length === 0) {
+    rows += `<tr><td colspan="${isUNO ? 8 : 7}">No bids to display.</td></tr>`;
+  } else {
+    bids.forEach(b => {
+      const statusCell = b.is_flagged
+        ? `<b class="err">FLAGGED</b>`
+        : `<span class="ok">Normal</span>`;
+      const actionCell = isUNO
+        ? `<td>${
+            b.is_flagged
+              ? `<button onclick="toggleBidFlag(${b.bid_id}, false)">Clear Flag</button>`
+              : `<button onclick="toggleBidFlag(${b.bid_id}, true)">Flag</button>`
+          }</td>`
+        : "";
+
+      rows += `
+        <tr>
+          <td>#${b.bid_id}</td>
+          <td>${b.bid_time}</td>
+          <td>${b.crop_name}</td>
+          <td>${b.buyer_name}</td>
+          <td><b>${b.bid_amount}</b></td>
+          <td>${statusCell}</td>
+          <td>${b.flag_reason}</td>
+          ${actionCell}
+        </tr>
+      `;
+    });
+  }
+
+  document.getElementById("bidsMonitorTable").innerHTML = rows;
+}
+
+async function toggleBidFlag(bidId, shouldFlag) {
+  let reason = "";
+  if (shouldFlag) {
+    const input = prompt("Enter reason for flagging this bid:", "Suspected price manipulation");
+    if (input === null) return;
+    reason = input;
+  }
+
+  const res = await fetch(`/api/bids/${bidId}/flag`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ is_flagged: shouldFlag, flag_reason: reason })
+  });
+  const data = await res.json();
+  const msgEl = document.getElementById("flagMsg");
+
+  if (res.ok) {
+    msgEl.className = "ok";
+    msgEl.innerText = data.message;
+    await loadBidsMonitor();
+  } else {
+    msgEl.className = "err";
+    msgEl.innerText = typeof data.detail === "string" ? data.detail : "Action failed.";
   }
 }
 
@@ -304,9 +398,10 @@ async function placeBid() {
 
   if (res.ok) {
     await loadCropsAndActions();
+    await loadBidsMonitor();
     await loadPriceComparison();
     const updatedMsg = document.getElementById("actionMsg");
-    updatedMsg.className = "ok";
+    updatedMsg.className = data.is_flagged ? "err" : "ok";
     updatedMsg.innerText = data.message;
   } else {
     msgEl.className = "err";
