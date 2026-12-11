@@ -1,53 +1,109 @@
+/* Page layout & soft background */
 body {
-  font-family: sans-serif;
-  max-width: 700px;
-  margin: 40px auto;
+  font-family: Arial, sans-serif;
+  max-width: 1000px;
+  margin: 24px auto;
   padding: 0 16px;
+  background-color: #f3f7f4;
+  color: #222;
 }
 
-input, button {
-  padding: 8px;
-  margin: 6px 0;
+/* White card look for login box, top bar, and each feature section */
+#loginBox, .topbar, .section {
+  background: #ffffff;
+  border: 1px solid #d5e3d8;
+  border-radius: 8px;
+  padding: 16px;
+  margin-top: 16px;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.05);
 }
 
-#loginBox input, #loginBox button {
-  display: block;
-  width: 100%;
-  max-width: 320px;
-  box-sizing: border-box;
+#loginBox {
+  max-width: 360px;
+  margin: 60px auto;
 }
 
 .topbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  border-left: 5px solid #2e7d32;
+  font-weight: bold;
 }
 
-.hint {
-  font-size: 13px;
-  color: #555;
+h2, h3 {
+  color: #1b5e20;
+  margin-top: 0;
 }
 
-#msg {
-  color: red;
+/* Inputs & dropdowns */
+input, select {
+  padding: 8px 10px;
+  margin: 6px 4px 6px 0;
+  border: 1px solid #b8c9bc;
+  border-radius: 5px;
 }
 
-.hidden {
-  display: none;
+#loginBox input, #loginBox button {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
 }
+
+/* Colorful pressable buttons */
+button {
+  background-color: #2e7d32;
+  color: #ffffff;
+  border: none;
+  border-radius: 5px;
+  padding: 8px 14px;
+  margin: 6px 4px 6px 0;
+  font-weight: bold;
+  cursor: pointer;
+  box-shadow: 0 3px 0 #1b5e20;
+  transition: background-color 0.15s, transform 0.05s;
+}
+
+button:hover {
+  background-color: #388e3c;
+}
+
+button:active {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 #1b5e20;
+}
+
+/* Colored, readable tables */
 table {
   width: 100%;
   border-collapse: collapse;
-  margin: 12px 0;
+  margin: 10px 0;
   font-size: 14px;
 }
 
-th, td {
-  border: 1px solid #ccc;
-  padding: 6px 8px;
+th {
+  background-color: #2e7d32;
+  color: #ffffff;
+  padding: 8px;
   text-align: left;
+  border: 1px solid #256628;
 }
 
-.ok { color: green; }
-.err { color: red; }
-.section { margin-top: 20px; }
+td {
+  border: 1px solid #d5e3d8;
+  padding: 7px 8px;
+}
+
+tr:nth-child(even) {
+  background-color: #f6faf7;
+}
+
+tr:hover {
+  background-color: #e8f5e9;
+}
+
+/* Status text & helper classes */
+.hint { font-size: 13px; color: #555; }
+.ok { color: #2e7d32; font-weight: bold; }
+.err, #msg { color: #c62828; font-weight: bold; }
+.hidden { display: none; }
