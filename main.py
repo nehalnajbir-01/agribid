@@ -3,6 +3,7 @@ import secrets
 import mysql.connector
 from fastapi import FastAPI, HTTPException, Request, Response, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 app = FastAPI(title="AgriBid API")
@@ -124,3 +125,4 @@ def logout(request: Request, response: Response):
 
     response.delete_cookie("session_token")
     return {"message": "Logged out successfully"}
+app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")

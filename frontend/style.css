@@ -1,0 +1,37 @@
+body {
+  font-family: sans-serif;
+  max-width: 700px;
+  margin: 40px auto;
+  padding: 0 16px;
+}
+
+input, button {
+  padding: 8px;
+  margin: 6px 0;
+}
+
+#loginBox input, #loginBox button {
+  display: block;
+  width: 100%;
+  max-width: 320px;
+  box-sizing: border-box;
+}
+
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.hint {
+  font-size: 13px;
+  color: #555;
+}
+
+#msg {
+  color: red;
+}
+
+.hidden {
+  display: none;
+}

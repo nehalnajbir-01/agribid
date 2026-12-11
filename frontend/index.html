@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AgriBid</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <div id="loginBox">
+    <h2>AgriBid Login</h2>
+    <p class="hint">
+      Demo accounts (password: <b>123456</b>)<br>
+      Buyer: buyer1@agribid.com<br>
+      UNO: uno@agribid.gov.bd<br>
+      Officer: officer@agribid.gov.bd
+    </p>
+    <input id="email" type="email" placeholder="Email" value="buyer1@agribid.com">
+    <input id="password" type="password" placeholder="Password" value="123456">
+    <button onclick="login()">Login</button>
+    <p id="msg"></p>
+  </div>
+
+  <div id="dashboardBox" class="hidden">
+    <div class="topbar">
+      <span id="userInfo"></span>
+      <button onclick="logout()">Logout</button>
+    </div>
+    <hr>
+    <div id="rolePanel"></div>
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>
