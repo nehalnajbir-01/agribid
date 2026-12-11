@@ -163,9 +163,9 @@ INSERT INTO Crop_Quality (officer_id, crop_id, inspection_date, verified_quantit
 (2, 3, '2026-12-09', 400.00, 'Grade A', 'Dry bulb, export quality', 'LOT-ONI-01');
 
 INSERT INTO Bid_Rules (crop_id, uno_id, min_bid_increment, max_bidding_duration, min_price_percent, max_price_percent, reference_price, effective_date, is_active) VALUES
-(1, 1, 2.00, 48, 90.00, 120.00, 70.00, '2026-12-01', TRUE),
-(2, 1, 1.50, 48, 85.00, 115.00, 40.00, '2026-12-01', TRUE),
-(3, 1, 3.00, 24, 90.00, 125.00, 95.00, '2026-12-01', TRUE);
+(1, 1, 2.00, 48, 90.00, 120.00, 70.00, 'CURDATE()', TRUE),
+(2, 1, 1.50, 48, 85.00, 115.00, 40.00, 'CURDATE()', TRUE),
+(3, 1, 3.00, 24, 90.00, 125.00, 95.00, 'CURDATE()', TRUE);
 
 INSERT INTO Bid (buyer_id, crop_id, uno_id, bid_amount, is_flagged, flag_reason) VALUES
 (3, 1, 1, 68.00, FALSE, NULL),
