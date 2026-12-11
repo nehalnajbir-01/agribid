@@ -588,7 +588,6 @@ def assign_inspection_lot(inspection_id: int, data: LotAssignRequest, user=Depen
         if not existing:
             raise HTTPException(status_code=404, detail="Inspection record not found")
 
-        # Prevent mixing different crops into the same LOT_group
         cur.execute(
             "SELECT DISTINCT crop_id FROM Crop_Quality WHERE LOT_group = %s AND crop_id <> %s",
             (new_lot, existing["crop_id"])
@@ -645,6 +644,130 @@ def place_combined_lot_bid(data: LotBidRequest, user=Depends(get_current_user)):
         )
         conn.commit()
         return result
+    finally:
+        cur.close()
+        conn.close()
+
+# ==========================================
+# FEATURE 8 (Member 3): Supply, Demand & Price Reports
+# ==========================================
+@app.get("/api/reports/market")
+def get_market_report(category: str = "", user=Depends(get_current_user)):
+    conn = get_db()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT DISTINCT category FROM Crop_Category ORDER BY category")
+        categories = [row["category"] for row in cur.fetchall()]
+
+        params = []
+        where_sql = ""
+        if category and category != "All":
+            where_sql = "WHERE c.category = %s"
+            params.append(category)
+
+        cur.execute(f"""
+            SELECT c.crop_id,
+                   c.crop_name,
+                   c.category,
+                   c.unit,
+                   COALESCE(q.batch_count, 0) AS verified_batches,
+                   ROUND(COALESCE(q.total_supply, 0), 2) AS total_supply,
+                   COALESCE(q.lot_count, 0) AS active_lots,
+                   COALESCE(b.total_bids, 0) AS total_bids,
+                   COALESCE(b.unique_buyers, 0) AS unique_buyers,
+                   COALESCE(b.flagged_bids, 0) AS flagged_bids,
+                   ROUND(COALESCE(r.reference_price, 0), 2) AS reference_price,
+                   ROUND(COALESCE(b.avg_bid, 0), 2) AS avg_bid_price,
+                   ROUND(COALESCE(b.min_bid, 0), 2) AS min_bid_price,
+                   ROUND(COALESCE(b.max_bid, 0), 2) AS max_bid_price,
+                   ROUND(COALESCE(b.max_bid - b.min_bid, 0), 2) AS price_spread,
+                   ROUND(COALESCE(q.total_supply, 0) * COALESCE(b.max_bid, r.reference_price, 0), 2) AS estimated_value
+            FROM Crop_Category c
+            LEFT JOIN Bid_Rules r
+                   ON c.crop_id = r.crop_id AND r.is_active = TRUE
+            LEFT JOIN (
+                SELECT crop_id,
+                       COUNT(*) AS batch_count,
+                       SUM(verified_quantity) AS total_supply,
+                       COUNT(DISTINCT NULLIF(TRIM(LOT_group), '')) AS lot_count
+                FROM Crop_Quality
+                GROUP BY crop_id
+            ) q ON c.crop_id = q.crop_id
+            LEFT JOIN (
+                SELECT crop_id,
+                       COUNT(*) AS total_bids,
+                       COUNT(DISTINCT buyer_id) AS unique_buyers,
+                       SUM(CASE WHEN is_flagged = TRUE THEN 1 ELSE 0 END) AS flagged_bids,
+                       AVG(bid_amount) AS avg_bid,
+                       MIN(bid_amount) AS min_bid,
+                       MAX(bid_amount) AS max_bid
+                FROM Bid
+                GROUP BY crop_id
+            ) b ON c.crop_id = b.crop_id
+            {where_sql}
+            ORDER BY c.crop_id
+        """, tuple(params))
+        crop_report = cur.fetchall()
+
+        for row in crop_report:
+            bids_cnt = int(row["total_bids"])
+            if bids_cnt >= 4:
+                row["demand_level"] = "High"
+            elif bids_cnt >= 2:
+                row["demand_level"] = "Medium"
+            elif bids_cnt == 1:
+                row["demand_level"] = "Low"
+            else:
+                row["demand_level"] = "No Demand"
+
+        cur.execute("""
+            SELECT c.category,
+                   COUNT(DISTINCT c.crop_id) AS crop_count,
+                   ROUND(COALESCE(SUM(q.total_supply), 0), 2) AS total_supply,
+                   COALESCE(SUM(b.total_bids), 0) AS total_bids,
+                   ROUND(COALESCE(AVG(b.avg_bid), 0), 2) AS avg_bid_price,
+                   ROUND(COALESCE(SUM(COALESCE(q.total_supply, 0) * COALESCE(b.max_bid, r.reference_price, 0)), 0), 2) AS estimated_value
+            FROM Crop_Category c
+            LEFT JOIN Bid_Rules r
+                   ON c.crop_id = r.crop_id AND r.is_active = TRUE
+            LEFT JOIN (
+                SELECT crop_id, SUM(verified_quantity) AS total_supply
+                FROM Crop_Quality
+                GROUP BY crop_id
+            ) q ON c.crop_id = q.crop_id
+            LEFT JOIN (
+                SELECT crop_id, COUNT(*) AS total_bids, AVG(bid_amount) AS avg_bid, MAX(bid_amount) AS max_bid
+                FROM Bid
+                GROUP BY crop_id
+            ) b ON c.crop_id = b.crop_id
+            GROUP BY c.category
+            ORDER BY estimated_value DESC
+        """)
+        category_summary = cur.fetchall()
+
+        cur.execute("""
+            SELECT COALESCE(SUM(CASE WHEN status = 'Paid' THEN agreed_amount ELSE 0 END), 0) AS paid_total,
+                   COALESCE(SUM(CASE WHEN status <> 'Paid' THEN agreed_amount ELSE 0 END), 0) AS pending_total
+            FROM Payment
+        """)
+        pay = cur.fetchone()
+
+        summary = {
+            "total_crops": len(crop_report),
+            "total_supply": round(sum(float(r["total_supply"]) for r in crop_report), 2),
+            "total_bids": sum(int(r["total_bids"]) for r in crop_report),
+            "flagged_bids": sum(int(r["flagged_bids"]) for r in crop_report),
+            "estimated_market_value": round(sum(float(r["estimated_value"]) for r in crop_report), 2),
+            "paid_payments": round(float(pay["paid_total"]), 2),
+            "pending_payments": round(float(pay["pending_total"]), 2)
+        }
+
+        return {
+            "categories": categories,
+            "summary": summary,
+            "crop_report": crop_report,
+            "category_summary": category_summary
+        }
     finally:
         cur.close()
         conn.close()

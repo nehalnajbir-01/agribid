@@ -1,5 +1,6 @@
 let currentUser = null;
 let loadedLots = [];
+let lastMarketReport = null;
 
 async function checkSession() {
   const res = await fetch("/api/me");
@@ -41,7 +42,7 @@ async function logout() {
 }
 
 // ==========================================
-// DASHBOARD: Features 1, 2, 4, 5 & 7
+// DASHBOARD: All 6 Core Features (1, 2, 4, 5, 7, 8)
 // ==========================================
 async function renderDashboard() {
   const panel = document.getElementById("rolePanel");
@@ -81,6 +82,20 @@ async function renderDashboard() {
       <h4>UNO Reference Price History</h4>
       <table id="ruleHistoryTable"></table>
     </div>
+    <div class="section">
+      <h3>Feature 8: Supply, Demand & Price Reports</h3>
+      <label for="reportCategoryFilter"><b>Filter by Category:</b></label>
+      <select id="reportCategoryFilter" onchange="loadMarketReport()">
+        <option value="All">All Categories</option>
+      </select>
+      <button onclick="downloadReportCSV()">Download CSV Report</button>
+      <h4>Overall Market Summary</h4>
+      <table id="marketSummaryTable"></table>
+      <h4>Crop-Level Supply, Demand & Price Report</h4>
+      <table id="cropReportTable"></table>
+      <h4>Category Breakdown</h4>
+      <table id="categorySummaryTable"></table>
+    </div>
   `;
 
   await loadCropsAndActions();
@@ -88,6 +103,7 @@ async function renderDashboard() {
   await loadBidsMonitor();
   await loadInspections();
   await loadPriceComparison();
+  await loadMarketReport();
 }
 
 async function loadCropsAndActions() {
@@ -268,6 +284,7 @@ async function placeLotBid() {
     await loadLots();
     await loadBidsMonitor();
     await loadPriceComparison();
+    await loadMarketReport();
     const updatedMsg = document.getElementById("lotBidMsg");
     if (updatedMsg) {
       updatedMsg.className = data.is_flagged ? "err" : "ok";
@@ -296,6 +313,7 @@ async function reassignLot(inspectionId, currentLot) {
     msgEl.innerText = data.message;
     await loadLots();
     await loadInspections();
+    await loadMarketReport();
   } else {
     msgEl.className = "err";
     msgEl.innerText = typeof data.detail === "string" ? data.detail : "Failed to update LOT group.";
@@ -379,6 +397,7 @@ async function toggleBidFlag(bidId, shouldFlag) {
     msgEl.className = "ok";
     msgEl.innerText = data.message;
     await loadBidsMonitor();
+    await loadMarketReport();
   } else {
     msgEl.className = "err";
     msgEl.innerText = typeof data.detail === "string" ? data.detail : "Action failed.";
@@ -527,6 +546,133 @@ async function loadCropTimeline() {
   document.getElementById("ruleHistoryTable").innerHTML = ruleRows;
 }
 
+// ==========================================
+// FEATURE 8: Supply, Demand & Price Reports
+// ==========================================
+async function loadMarketReport() {
+  const filterEl = document.getElementById("reportCategoryFilter");
+  const selectedCat = filterEl ? filterEl.value : "All";
+  const query = selectedCat && selectedCat !== "All" ? `?category=${encodeURIComponent(selectedCat)}` : "";
+
+  const res = await fetch(`/api/reports/market${query}`);
+  const data = await res.json();
+  lastMarketReport = data;
+
+  // Populate category filter options while preserving selection
+  if (filterEl) {
+    let opts = `<option value="All">All Categories</option>`;
+    data.categories.forEach(cat => {
+      opts += `<option value="${cat}">${cat}</option>`;
+    });
+    filterEl.innerHTML = opts;
+    filterEl.value = selectedCat || "All";
+  }
+
+  // 1. Overall Market Summary Table
+  const s = data.summary;
+  document.getElementById("marketSummaryTable").innerHTML = `
+    <tr>
+      <th>Crops Listed</th>
+      <th>Verified Supply</th>
+      <th>Total Bids</th>
+      <th>Flagged Bids</th>
+      <th>Est. Market Value</th>
+      <th>Paid / Pending Payments</th>
+    </tr>
+    <tr>
+      <td><b>${s.total_crops}</b></td>
+      <td><b>${s.total_supply} kg</b></td>
+      <td><b>${s.total_bids}</b></td>
+      <td class="${s.flagged_bids > 0 ? "err" : "ok"}"><b>${s.flagged_bids}</b></td>
+      <td><b>${s.estimated_market_value} BDT</b></td>
+      <td><span class="ok">${s.paid_payments}</span> / ${s.pending_payments} BDT</td>
+    </tr>
+  `;
+
+  // 2. Crop-Level Supply, Demand & Price Table
+  let cropRows = `
+    <tr>
+      <th>Crop</th>
+      <th>Category</th>
+      <th>Supply (Batches / Lots)</th>
+      <th>Demand (Bids / Buyers)</th>
+      <th>Demand Level</th>
+      <th>Ref / Avg / Max Price</th>
+      <th>Spread</th>
+      <th>Est. Value (BDT)</th>
+    </tr>
+  `;
+  data.crop_report.forEach(r => {
+    const demandClass = r.demand_level === "High" ? "ok" : (r.demand_level === "No Demand" ? "err" : "");
+    cropRows += `
+      <tr>
+        <td><b>${r.crop_name}</b></td>
+        <td>${r.category}</td>
+        <td>${r.total_supply} ${r.unit} (${r.verified_batches} / ${r.active_lots})</td>
+        <td>${r.total_bids} bids (${r.unique_buyers} buyers)</td>
+        <td class="${demandClass}"><b>${r.demand_level}</b></td>
+        <td>${r.reference_price} / ${r.avg_bid_price} / <b>${r.max_bid_price}</b></td>
+        <td>${r.price_spread}</td>
+        <td><b>${r.estimated_value}</b></td>
+      </tr>
+    `;
+  });
+  document.getElementById("cropReportTable").innerHTML = cropRows;
+
+  // 3. Category Breakdown Table
+  let catRows = `
+    <tr>
+      <th>Category</th>
+      <th>Crops</th>
+      <th>Total Verified Supply</th>
+      <th>Total Bids</th>
+      <th>Avg Bid Price</th>
+      <th>Est. Category Value (BDT)</th>
+    </tr>
+  `;
+  data.category_summary.forEach(cat => {
+    catRows += `
+      <tr>
+        <td><b>${cat.category}</b></td>
+        <td>${cat.crop_count}</td>
+        <td>${cat.total_supply} kg</td>
+        <td>${cat.total_bids}</td>
+        <td>${cat.avg_bid_price}</td>
+        <td><b>${cat.estimated_value}</b></td>
+      </tr>
+    `;
+  });
+  document.getElementById("categorySummaryTable").innerHTML = catRows;
+}
+
+function downloadReportCSV() {
+  if (!lastMarketReport || !lastMarketReport.crop_report.length) return;
+
+  const headers = [
+    "Crop", "Category", "Unit", "Verified_Batches", "Total_Supply", "Active_Lots",
+    "Total_Bids", "Unique_Buyers", "Demand_Level", "Ref_Price", "Avg_Bid",
+    "Min_Bid", "Max_Bid", "Price_Spread", "Estimated_Value_BDT"
+  ];
+  const lines = [headers.join(",")];
+
+  lastMarketReport.crop_report.forEach(r => {
+    const row = [
+      `"${r.crop_name}"`, `"${r.category}"`, r.unit, r.verified_batches, r.total_supply,
+      r.active_lots, r.total_bids, r.unique_buyers, r.demand_level, r.reference_price,
+      r.avg_bid_price, r.min_bid_price, r.max_bid_price, r.price_spread, r.estimated_value
+    ];
+    lines.push(row.join(","));
+  });
+
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "agribid_market_report.csv";
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 async function placeBid() {
   const crop_id = parseInt(document.getElementById("bidCropId").value);
   const bid_amount = parseFloat(document.getElementById("bidAmount").value);
@@ -550,6 +696,7 @@ async function placeBid() {
     await loadLots();
     await loadBidsMonitor();
     await loadPriceComparison();
+    await loadMarketReport();
     const updatedMsg = document.getElementById("actionMsg");
     updatedMsg.className = data.is_flagged ? "err" : "ok";
     updatedMsg.innerText = data.message;
@@ -587,6 +734,7 @@ async function saveRule() {
     await loadCropsAndActions();
     await loadLots();
     await loadPriceComparison();
+    await loadMarketReport();
     const updatedMsg = document.getElementById("actionMsg");
     updatedMsg.className = "ok";
     updatedMsg.innerText = data.message;
@@ -623,6 +771,7 @@ async function submitInspection() {
     await loadCropsAndActions();
     await loadLots();
     await loadInspections();
+    await loadMarketReport();
     const updatedMsg = document.getElementById("actionMsg");
     updatedMsg.className = "ok";
     updatedMsg.innerText = data.message;
