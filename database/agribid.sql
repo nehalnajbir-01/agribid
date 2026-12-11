@@ -154,7 +154,9 @@ INSERT INTO Krishi_Officer (user_id, area) VALUES
 INSERT INTO Crop_Category (uno_id, crop_name, category, unit) VALUES
 (1, 'Miniket Rice', 'Grain', 'kg'),
 (1, 'Munshiganj Potato', 'Vegetable', 'kg'),
-(1, 'Pabna Onion', 'Spice', 'kg');
+(1, 'Pabna Onion', 'Spice', 'kg')
+(1, 'Bogura Red Chili', 'Spice', 'kg')
+;
 
 INSERT INTO Crop_Quality (officer_id, crop_id, inspection_date, verified_quantity, verified_grade, remarks, LOT_group) VALUES
 (2, 1, '2026-12-08', 500.00, 'Grade A', 'Low moisture, clean grain', 'LOT-RICE-01'),
@@ -165,7 +167,8 @@ INSERT INTO Crop_Quality (officer_id, crop_id, inspection_date, verified_quantit
 INSERT INTO Bid_Rules (crop_id, uno_id, min_bid_increment, max_bidding_duration, min_price_percent, max_price_percent, reference_price, effective_date, is_active) VALUES
 (1, 1, 2.00, 48, 90.00, 120.00, 70.00, 'CURDATE()', TRUE),
 (2, 1, 1.50, 48, 85.00, 115.00, 40.00, 'CURDATE()', TRUE),
-(3, 1, 3.00, 24, 90.00, 125.00, 95.00, 'CURDATE()', TRUE);
+(3, 1, 3.00, 24, 90.00, 125.00, 95.00, 'CURDATE()', TRUE)
+(4, 1, 5.00, 48, 90.00, 120.00, 180.00,'CURDATE()', TRUE);
 
 INSERT INTO Bid (buyer_id, crop_id, uno_id, bid_amount, is_flagged, flag_reason) VALUES
 (3, 1, 1, 68.00, FALSE, NULL),

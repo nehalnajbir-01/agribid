@@ -16,7 +16,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Active login sessions: {session_token: {user_id, name, email, role}}
 SESSIONS = {}
 
 def get_db():
@@ -24,7 +23,7 @@ def get_db():
         return mysql.connector.connect(
             host="127.0.0.1",
             user="root",
-            password="",          # Default XAMPP MySQL password is empty
+            password="",
             database="agribid_db"
         )
     except mysql.connector.Error as err:
@@ -39,11 +38,13 @@ def get_current_user(request: Request):
         raise HTTPException(status_code=401, detail="Not logged in")
     return SESSIONS[token]
 
+# ==========================================
+# AUTH & HEALTH
+# ==========================================
 class LoginRequest(BaseModel):
     email: str
     password: str
 
-# --- Health Check (Tests MariaDB Connection) ---
 @app.get("/api/health")
 def health_check():
     conn = get_db()
@@ -56,7 +57,6 @@ def health_check():
         cur.close()
         conn.close()
 
-# --- Login ---
 @app.post("/api/login")
 def login(data: LoginRequest, response: Response):
     conn = get_db()
@@ -70,7 +70,6 @@ def login(data: LoginRequest, response: Response):
         if not user or user["password"] != hash_password(data.password):
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
-        # Detect role from subtype tables
         uid = user["user_id"]
         role = "User"
         for table, role_name in [("UNO", "UNO"), ("Krishi_Officer", "Krishi Officer"), ("Buyer", "Buyer")]:
@@ -99,12 +98,10 @@ def login(data: LoginRequest, response: Response):
         cur.close()
         conn.close()
 
-# --- Current Session Check ---
 @app.get("/api/me")
 def get_me(user=Depends(get_current_user)):
     return user
 
-# --- Logout ---
 @app.post("/api/logout")
 def logout(request: Request, response: Response):
     token = request.cookies.get("session_token")
@@ -125,8 +122,9 @@ def logout(request: Request, response: Response):
 
     response.delete_cookie("session_token")
     return {"message": "Logged out successfully"}
+
 # ==========================================
-# FEATURE 1 (Member 1): Regulation-Driven Bidding
+# FEATURE 1 & 2: Regulation-Driven Bidding + Verification Gate
 # ==========================================
 class RuleRequest(BaseModel):
     crop_id: int
@@ -134,11 +132,18 @@ class RuleRequest(BaseModel):
     min_price_percent: float
     max_price_percent: float
     min_bid_increment: float
-    max_bidding_duration: int  # in hours
+    max_bidding_duration: int
 
 class BidRequest(BaseModel):
     crop_id: int
     bid_amount: float
+
+class InspectionRequest(BaseModel):
+    crop_id: int
+    verified_quantity: float
+    verified_grade: str
+    lot_group: str = ""
+    remarks: str = ""
 
 @app.get("/api/crops-with-rules")
 def get_crops_with_rules(user=Depends(get_current_user)):
@@ -153,7 +158,9 @@ def get_crops_with_rules(user=Depends(get_current_user)):
                    ROUND(r.reference_price * (r.max_price_percent / 100), 2) AS max_allowed_price,
                    DATE_FORMAT(DATE_ADD(r.effective_date, INTERVAL r.max_bidding_duration HOUR), '%Y-%m-%d %H:%i') AS deadline,
                    (NOW() > DATE_ADD(r.effective_date, INTERVAL r.max_bidding_duration HOUR)) AS is_expired,
-                   COALESCE((SELECT MAX(b.bid_amount) FROM Bid b WHERE b.crop_id = c.crop_id), 0) AS highest_bid
+                   COALESCE((SELECT MAX(b.bid_amount) FROM Bid b WHERE b.crop_id = c.crop_id), 0) AS highest_bid,
+                   COALESCE((SELECT SUM(q.verified_quantity) FROM Crop_Quality q WHERE q.crop_id = c.crop_id), 0) AS verified_quantity,
+                   (SELECT q.verified_grade FROM Crop_Quality q WHERE q.crop_id = c.crop_id ORDER BY q.inspection_id DESC LIMIT 1) AS verified_grade
             FROM Crop_Category c
             JOIN Bid_Rules r ON c.crop_id = r.crop_id AND r.is_active = TRUE
             ORDER BY c.crop_id
@@ -175,7 +182,6 @@ def set_bid_rule(data: RuleRequest, user=Depends(get_current_user)):
     conn = get_db()
     cur = conn.cursor()
     try:
-        # Deactivate previous active rule(s) for this crop to preserve history
         cur.execute("UPDATE Bid_Rules SET is_active = FALSE WHERE crop_id = %s", (data.crop_id,))
         cur.execute("""
             INSERT INTO Bid_Rules
@@ -205,6 +211,19 @@ def place_bid(data: BidRequest, user=Depends(get_current_user)):
     conn = get_db()
     cur = conn.cursor(dictionary=True)
     try:
+        # FEATURE 2 GATE: Block bids if crop has no verified Krishi Officer inspection
+        cur.execute(
+            "SELECT COALESCE(SUM(verified_quantity), 0) AS total_qty FROM Crop_Quality WHERE crop_id = %s",
+            (data.crop_id,)
+        )
+        ver = cur.fetchone()
+        if float(ver["total_qty"]) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Bid rejected by Verification Gate: Crop has not been verified by a Krishi Officer yet!"
+            )
+
+        # FEATURE 1 RULES: Check active UNO rule, deadline, range, and increment
         cur.execute("""
             SELECT *,
                    (NOW() > DATE_ADD(effective_date, INTERVAL max_bidding_duration HOUR)) AS is_expired
@@ -216,11 +235,9 @@ def place_bid(data: BidRequest, user=Depends(get_current_user)):
         if not rule:
             raise HTTPException(status_code=400, detail="No active UNO bidding rule found for this crop")
 
-        # 1. Check deadline
         if rule["is_expired"]:
             raise HTTPException(status_code=400, detail="Bid rejected: bidding deadline has passed!")
 
-        # 2. Check allowed price range (% of reference price)
         ref_price = float(rule["reference_price"])
         min_allowed = round(ref_price * (float(rule["min_price_percent"]) / 100.0), 2)
         max_allowed = round(ref_price * (float(rule["max_price_percent"]) / 100.0), 2)
@@ -232,7 +249,6 @@ def place_bid(data: BidRequest, user=Depends(get_current_user)):
                 detail=f"Bid rejected by UNO rule! Allowed range: {min_allowed:.2f} to {max_allowed:.2f}"
             )
 
-        # 3. Check minimum bid increment over current highest bid
         cur.execute("SELECT MAX(bid_amount) AS highest FROM Bid WHERE crop_id = %s", (data.crop_id,))
         row = cur.fetchone()
         highest = float(row["highest"]) if row["highest"] is not None else 0.0
@@ -242,7 +258,6 @@ def place_bid(data: BidRequest, user=Depends(get_current_user)):
                 detail=f"Bid rejected! Minimum next bid is {highest + min_inc:.2f} (highest {highest:.2f} + increment {min_inc:.2f})"
             )
 
-        # 4. Save valid bid + AuditLog
         cur.execute(
             "INSERT INTO Bid (buyer_id, crop_id, uno_id, bid_amount, is_flagged) VALUES (%s, %s, %s, %s, FALSE)",
             (user["user_id"], data.crop_id, rule["uno_id"], data.bid_amount)
@@ -256,4 +271,57 @@ def place_bid(data: BidRequest, user=Depends(get_current_user)):
     finally:
         cur.close()
         conn.close()
+
+@app.get("/api/inspections")
+def get_inspections(user=Depends(get_current_user)):
+    conn = get_db()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("""
+            SELECT q.inspection_id, c.crop_name, c.unit, u.name AS officer_name,
+                   DATE_FORMAT(q.inspection_date, '%Y-%m-%d') AS inspection_date,
+                   q.verified_quantity, q.verified_grade,
+                   COALESCE(q.LOT_group, '-') AS lot_group,
+                   COALESCE(q.remarks, '-') AS remarks
+            FROM Crop_Quality q
+            JOIN Crop_Category c ON q.crop_id = c.crop_id
+            JOIN `User` u ON q.officer_id = u.user_id
+            ORDER BY q.inspection_id DESC
+        """)
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+
+@app.post("/api/inspections")
+def verify_crop(data: InspectionRequest, user=Depends(get_current_user)):
+    if user["role"] != "Krishi Officer":
+        raise HTTPException(status_code=403, detail="Only a Krishi Officer can verify crop quality")
+    if data.verified_quantity <= 0 or not data.verified_grade.strip():
+        raise HTTPException(status_code=400, detail="Verified quantity must be positive and grade is required")
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO Crop_Quality
+                (officer_id, crop_id, inspection_date, verified_quantity, verified_grade, remarks, LOT_group)
+            VALUES (%s, %s, CURDATE(), %s, %s, %s, %s)
+        """, (
+            user["user_id"], data.crop_id, data.verified_quantity,
+            data.verified_grade.strip(),
+            data.remarks.strip() or None,
+            data.lot_group.strip() or None
+        ))
+        cur.execute(
+            "INSERT INTO AuditLog (user_id, action, table_name, new_value) VALUES (%s, %s, %s, %s)",
+            (user["user_id"], "VERIFY_CROP", "Crop_Quality",
+             f"crop_id={data.crop_id}, qty={data.verified_quantity}, grade={data.verified_grade}, lot={data.lot_group}")
+        )
+        conn.commit()
+        return {"message": "Crop verified! Bidding is now unlocked for this crop."}
+    finally:
+        cur.close()
+        conn.close()
+
 app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")

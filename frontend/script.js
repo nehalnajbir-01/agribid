@@ -40,19 +40,24 @@ async function logout() {
 }
 
 // ==========================================
-// FEATURE 1: Regulation-Driven Bidding UI
+// DASHBOARD: Features 1 & 2
 // ==========================================
 async function renderDashboard() {
   const panel = document.getElementById("rolePanel");
   panel.innerHTML = `
     <div class="section">
-      <h3>Feature 1: Active Crops & UNO Bidding Rules</h3>
+      <h3>Active Crops, Verification Status & UNO Rules</h3>
       <table id="cropsTable"></table>
     </div>
     <div id="actionSection" class="section"></div>
+    <div class="section">
+      <h3>Feature 2: Krishi Officer Verification Records</h3>
+      <table id="inspectionsTable"></table>
+    </div>
   `;
 
   await loadCropsAndActions();
+  await loadInspections();
 }
 
 async function loadCropsAndActions() {
@@ -62,30 +67,35 @@ async function loadCropsAndActions() {
   let rows = `
     <tr>
       <th>Crop</th>
+      <th>Verification Gate</th>
       <th>Ref Price</th>
       <th>Allowed Range</th>
-      <th>Min Increment</th>
+      <th>Min Inc</th>
       <th>Highest Bid</th>
-      <th>Deadline</th>
       <th>Status</th>
     </tr>
   `;
   let options = "";
 
   crops.forEach(c => {
+    const isVerified = Number(c.verified_quantity) > 0;
+    const gateText = isVerified
+      ? `<span class="ok">Verified (${c.verified_quantity} ${c.unit}, ${c.verified_grade})</span>`
+      : `<span class="err">Unverified (Locked)</span>`;
     const status = c.is_expired ? "Closed" : "Open";
+
     rows += `
       <tr>
-        <td>${c.crop_name} (${c.unit})</td>
+        <td>${c.crop_name}</td>
+        <td>${gateText}</td>
         <td>${c.reference_price}</td>
         <td>${c.min_allowed_price} – ${c.max_allowed_price}</td>
         <td>+${c.min_bid_increment}</td>
         <td><b>${c.highest_bid}</b></td>
-        <td>${c.deadline}</td>
         <td>${status}</td>
       </tr>
     `;
-    options += `<option value="${c.crop_id}">${c.crop_name}</option>`;
+    options += `<option value="${c.crop_id}">${c.crop_name} ${isVerified ? "" : "(Unverified)"}</option>`;
   });
 
   document.getElementById("cropsTable").innerHTML = rows;
@@ -97,7 +107,7 @@ async function loadCropsAndActions() {
       <select id="bidCropId">${options}</select>
       <input id="bidAmount" type="number" step="0.5" placeholder="Bid Amount (BDT)">
       <button onclick="placeBid()">Submit Bid</button>
-      <p id="feature1Msg"></p>
+      <p id="actionMsg"></p>
     `;
   } else if (currentUser.role === "UNO") {
     actionDiv.innerHTML = `
@@ -107,19 +117,65 @@ async function loadCropsAndActions() {
       <input id="minPct" type="number" step="1" placeholder="Min % (e.g. 90)">
       <input id="maxPct" type="number" step="1" placeholder="Max % (e.g. 120)"><br>
       <input id="minInc" type="number" step="0.5" placeholder="Min Increment (e.g. 2)">
-      <input id="maxDur" type="number" step="1" placeholder="Duration in Hours (e.g. 48)">
+      <input id="maxDur" type="number" step="1" placeholder="Duration Hours (e.g. 48)">
       <button onclick="saveRule()">Save Active Rule</button>
-      <p id="feature1Msg"></p>
+      <p id="actionMsg"></p>
     `;
-  } else {
-    actionDiv.innerHTML = `<p>Krishi Officer inspection panel will be added in Phase 5.2.</p>`;
+  } else if (currentUser.role === "Krishi Officer") {
+    actionDiv.innerHTML = `
+      <h4>Verify Crop Quality (Krishi Officer)</h4>
+      <select id="inspCropId">${options}</select><br>
+      <input id="inspQty" type="number" step="1" placeholder="Verified Qty (e.g. 250)">
+      <select id="inspGrade">
+        <option value="Grade A">Grade A</option>
+        <option value="Grade B">Grade B</option>
+        <option value="Grade C">Grade C</option>
+      </select><br>
+      <input id="inspLot" type="text" placeholder="LOT Group (e.g. LOT-CHI-01)">
+      <input id="inspRemarks" type="text" placeholder="Remarks (e.g. Fresh dry stock)">
+      <button onclick="submitInspection()">Verify & Unlock Crop</button>
+      <p id="actionMsg"></p>
+    `;
   }
+}
+
+async function loadInspections() {
+  const res = await fetch("/api/inspections");
+  const list = await res.json();
+
+  let rows = `
+    <tr>
+      <th>Date</th>
+      <th>Crop</th>
+      <th>Officer</th>
+      <th>Quantity</th>
+      <th>Grade</th>
+      <th>LOT Group</th>
+      <th>Remarks</th>
+    </tr>
+  `;
+
+  list.forEach(item => {
+    rows += `
+      <tr>
+        <td>${item.inspection_date}</td>
+        <td>${item.crop_name}</td>
+        <td>${item.officer_name}</td>
+        <td>${item.verified_quantity} ${item.unit}</td>
+        <td>${item.verified_grade}</td>
+        <td>${item.lot_group}</td>
+        <td>${item.remarks}</td>
+      </tr>
+    `;
+  });
+
+  document.getElementById("inspectionsTable").innerHTML = rows;
 }
 
 async function placeBid() {
   const crop_id = parseInt(document.getElementById("bidCropId").value);
   const bid_amount = parseFloat(document.getElementById("bidAmount").value);
-  const msgEl = document.getElementById("feature1Msg");
+  const msgEl = document.getElementById("actionMsg");
 
   if (isNaN(bid_amount)) {
     msgEl.className = "err";
@@ -135,11 +191,10 @@ async function placeBid() {
   const data = await res.json();
 
   if (res.ok) {
-    msgEl.className = "ok";
-    msgEl.innerText = data.message;
     await loadCropsAndActions();
-    document.getElementById("feature1Msg").className = "ok";
-    document.getElementById("feature1Msg").innerText = data.message;
+    const updatedMsg = document.getElementById("actionMsg");
+    updatedMsg.className = "ok";
+    updatedMsg.innerText = data.message;
   } else {
     msgEl.className = "err";
     msgEl.innerText = typeof data.detail === "string" ? data.detail : "Invalid input.";
@@ -147,7 +202,7 @@ async function placeBid() {
 }
 
 async function saveRule() {
-  const msgEl = document.getElementById("feature1Msg");
+  const msgEl = document.getElementById("actionMsg");
   const payload = {
     crop_id: parseInt(document.getElementById("ruleCropId").value),
     reference_price: parseFloat(document.getElementById("refPrice").value),
@@ -172,12 +227,47 @@ async function saveRule() {
 
   if (res.ok) {
     await loadCropsAndActions();
-    const updatedMsg = document.getElementById("feature1Msg");
+    const updatedMsg = document.getElementById("actionMsg");
     updatedMsg.className = "ok";
     updatedMsg.innerText = data.message;
   } else {
     msgEl.className = "err";
     msgEl.innerText = typeof data.detail === "string" ? data.detail : "Failed to save rule.";
+  }
+}
+
+async function submitInspection() {
+  const msgEl = document.getElementById("actionMsg");
+  const payload = {
+    crop_id: parseInt(document.getElementById("inspCropId").value),
+    verified_quantity: parseFloat(document.getElementById("inspQty").value),
+    verified_grade: document.getElementById("inspGrade").value,
+    lot_group: document.getElementById("inspLot").value,
+    remarks: document.getElementById("inspRemarks").value
+  };
+
+  if (isNaN(payload.verified_quantity) || payload.verified_quantity <= 0) {
+    msgEl.className = "err";
+    msgEl.innerText = "Please enter a valid positive quantity.";
+    return;
+  }
+
+  const res = await fetch("/api/inspections", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+
+  if (res.ok) {
+    await loadCropsAndActions();
+    await loadInspections();
+    const updatedMsg = document.getElementById("actionMsg");
+    updatedMsg.className = "ok";
+    updatedMsg.innerText = data.message;
+  } else {
+    msgEl.className = "err";
+    msgEl.innerText = typeof data.detail === "string" ? data.detail : "Verification failed.";
   }
 }
 
