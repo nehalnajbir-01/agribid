@@ -40,7 +40,7 @@ async function logout() {
 }
 
 // ==========================================
-// DASHBOARD: Features 1 & 2
+// DASHBOARD: Features 1, 2 & 4
 // ==========================================
 async function renderDashboard() {
   const panel = document.getElementById("rolePanel");
@@ -54,10 +54,21 @@ async function renderDashboard() {
       <h3>Feature 2: Krishi Officer Verification Records</h3>
       <table id="inspectionsTable"></table>
     </div>
+    <div class="section">
+      <h3>Feature 4: Historical Price Comparison</h3>
+      <table id="priceCompTable"></table>
+      <label for="historyCropSelect"><b>View Price Timeline for:</b></label>
+      <select id="historyCropSelect" onchange="loadCropTimeline()"></select>
+      <h4>Daily Historical Bid Prices</h4>
+      <table id="dailyBidsTable"></table>
+      <h4>UNO Reference Price History</h4>
+      <table id="ruleHistoryTable"></table>
+    </div>
   `;
 
   await loadCropsAndActions();
   await loadInspections();
+  await loadPriceComparison();
 }
 
 async function loadCropsAndActions() {
@@ -172,6 +183,107 @@ async function loadInspections() {
   document.getElementById("inspectionsTable").innerHTML = rows;
 }
 
+async function loadPriceComparison() {
+  const res = await fetch("/api/price-comparison");
+  const items = await res.json();
+
+  let rows = `
+    <tr>
+      <th>Crop</th>
+      <th>Current Ref Price</th>
+      <th>Hist. Avg Bid</th>
+      <th>Hist. Min – Max</th>
+      <th>Total Bids</th>
+      <th>Avg vs Ref</th>
+    </tr>
+  `;
+  let selectOptions = "";
+
+  items.forEach(c => {
+    const hasBids = Number(c.total_bids) > 0;
+    const diffNum = Number(c.avg_vs_ref_pct);
+    const diffText = hasBids
+      ? `<span class="${diffNum >= 0 ? "ok" : "err"}">${diffNum > 0 ? "+" : ""}${diffNum}%</span>`
+      : "No bids yet";
+
+    rows += `
+      <tr>
+        <td>${c.crop_name} (${c.unit})</td>
+        <td>${c.current_ref_price}</td>
+        <td>${hasBids ? c.avg_bid_price : "-"}</td>
+        <td>${hasBids ? `${c.min_bid_price} – ${c.max_bid_price}` : "-"}</td>
+        <td>${c.total_bids}</td>
+        <td>${diffText}</td>
+      </tr>
+    `;
+    selectOptions += `<option value="${c.crop_id}">${c.crop_name}</option>`;
+  });
+
+  document.getElementById("priceCompTable").innerHTML = rows;
+  const selectEl = document.getElementById("historyCropSelect");
+  const prevVal = selectEl.value;
+  selectEl.innerHTML = selectOptions;
+  if (prevVal) selectEl.value = prevVal;
+
+  await loadCropTimeline();
+}
+
+async function loadCropTimeline() {
+  const cropId = document.getElementById("historyCropSelect").value;
+  if (!cropId) return;
+
+  const res = await fetch(`/api/price-history/${cropId}`);
+  const data = await res.json();
+
+  let bidRows = `
+    <tr>
+      <th>Date</th>
+      <th>Bids Count</th>
+      <th>Min Bid</th>
+      <th>Avg Bid</th>
+      <th>Max Bid</th>
+    </tr>
+  `;
+  if (data.daily_bids.length === 0) {
+    bidRows += `<tr><td colspan="5">No bids recorded for this crop yet.</td></tr>`;
+  } else {
+    data.daily_bids.forEach(d => {
+      bidRows += `
+        <tr>
+          <td>${d.bid_date}</td>
+          <td>${d.bid_count}</td>
+          <td>${d.min_bid}</td>
+          <td><b>${d.avg_bid}</b></td>
+          <td>${d.max_bid}</td>
+        </tr>
+      `;
+    });
+  }
+  document.getElementById("dailyBidsTable").innerHTML = bidRows;
+
+  let ruleRows = `
+    <tr>
+      <th>Effective Date</th>
+      <th>Ref Price</th>
+      <th>Allowed % Range</th>
+      <th>Set By (UNO)</th>
+      <th>Status</th>
+    </tr>
+  `;
+  data.rule_history.forEach(r => {
+    ruleRows += `
+      <tr>
+        <td>${r.effective_date}</td>
+        <td><b>${r.reference_price}</b></td>
+        <td>${r.min_price_percent}% – ${r.max_price_percent}%</td>
+        <td>${r.uno_name}</td>
+        <td>${r.is_active ? '<span class="ok">Active</span>' : "Historical"}</td>
+      </tr>
+    `;
+  });
+  document.getElementById("ruleHistoryTable").innerHTML = ruleRows;
+}
+
 async function placeBid() {
   const crop_id = parseInt(document.getElementById("bidCropId").value);
   const bid_amount = parseFloat(document.getElementById("bidAmount").value);
@@ -192,6 +304,7 @@ async function placeBid() {
 
   if (res.ok) {
     await loadCropsAndActions();
+    await loadPriceComparison();
     const updatedMsg = document.getElementById("actionMsg");
     updatedMsg.className = "ok";
     updatedMsg.innerText = data.message;
@@ -227,6 +340,7 @@ async function saveRule() {
 
   if (res.ok) {
     await loadCropsAndActions();
+    await loadPriceComparison();
     const updatedMsg = document.getElementById("actionMsg");
     updatedMsg.className = "ok";
     updatedMsg.innerText = data.message;
