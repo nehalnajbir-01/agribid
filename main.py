@@ -39,6 +39,119 @@ def get_current_user(request: Request):
     return SESSIONS[token]
 
 # ==========================================
+# SHARED BID VALIDATION & AUTO-FLAGGING HELPER
+# ==========================================
+def validate_and_insert_bid(cur, user, crop_id: int, bid_amount: float, lot_info: dict = None):
+    # FEATURE 2 GATE: Block bids if crop has no verified Krishi Officer inspection
+    cur.execute(
+        "SELECT COALESCE(SUM(verified_quantity), 0) AS total_qty FROM Crop_Quality WHERE crop_id = %s",
+        (crop_id,)
+    )
+    ver = cur.fetchone()
+    if float(ver["total_qty"]) <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Bid rejected by Verification Gate: Crop has not been verified by a Krishi Officer yet!"
+        )
+
+    # FEATURE 1 RULES: Check active UNO rule, deadline, range, and increment
+    cur.execute("""
+        SELECT *,
+               (NOW() > DATE_ADD(effective_date, INTERVAL max_bidding_duration HOUR)) AS is_expired
+        FROM Bid_Rules
+        WHERE crop_id = %s AND is_active = TRUE
+        ORDER BY rule_id DESC LIMIT 1
+    """, (crop_id,))
+    rule = cur.fetchone()
+    if not rule:
+        raise HTTPException(status_code=400, detail="No active UNO bidding rule found for this crop")
+
+    if rule["is_expired"]:
+        raise HTTPException(status_code=400, detail="Bid rejected: bidding deadline has passed!")
+
+    ref_price = float(rule["reference_price"])
+    min_allowed = round(ref_price * (float(rule["min_price_percent"]) / 100.0), 2)
+    max_allowed = round(ref_price * (float(rule["max_price_percent"]) / 100.0), 2)
+    min_inc = float(rule["min_bid_increment"])
+
+    if bid_amount < min_allowed or bid_amount > max_allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Bid rejected by UNO rule! Unit price ({bid_amount:.2f}) must be between {min_allowed:.2f} and {max_allowed:.2f}"
+        )
+
+    cur.execute("""
+        SELECT bid_amount, buyer_id
+        FROM Bid
+        WHERE crop_id = %s
+        ORDER BY bid_amount DESC, bid_id DESC
+        LIMIT 1
+    """, (crop_id,))
+    top_bid = cur.fetchone()
+    highest = float(top_bid["bid_amount"]) if top_bid else 0.0
+    top_buyer_id = top_bid["buyer_id"] if top_bid else None
+
+    if highest > 0 and bid_amount < round(highest + min_inc, 2):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Bid rejected! Minimum next unit bid is {highest + min_inc:.2f} (highest {highest:.2f} + increment {min_inc:.2f})"
+        )
+
+    # FEATURE 5 AUTO-FLAGGING: Detect suspicious bidding patterns
+    reasons = []
+    if highest > 0 and min_inc > 0 and (bid_amount - highest) >= round(min_inc * 3, 2):
+        reasons.append(f"Abrupt price jump (+{bid_amount - highest:.2f}, >= 3x min increment)")
+    if top_buyer_id == user["user_id"]:
+        reasons.append("Consecutive self-bidding by same buyer")
+
+    cur.execute("""
+        SELECT COUNT(*) AS recent_count
+        FROM Bid
+        WHERE buyer_id = %s AND crop_id = %s
+          AND bid_time >= DATE_SUB(NOW(), INTERVAL 10 MINUTE)
+    """, (user["user_id"], crop_id))
+    if cur.fetchone()["recent_count"] >= 2:
+        reasons.append("Rapid bidding (3+ bids within 10 minutes)")
+
+    is_flagged = len(reasons) > 0
+    flag_reason = "; ".join(reasons) if is_flagged else None
+
+    cur.execute(
+        "INSERT INTO Bid (buyer_id, crop_id, uno_id, bid_amount, is_flagged, flag_reason) VALUES (%s, %s, %s, %s, %s, %s)",
+        (user["user_id"], crop_id, rule["uno_id"], bid_amount, is_flagged, flag_reason)
+    )
+
+    if lot_info:
+        action_name = "PLACE_LOT_BID"
+        audit_note = (
+            f"lot={lot_info['lot_group']}, qty={lot_info['total_qty']}, "
+            f"total={lot_info['total_bid_amount']:.2f}, unit={bid_amount:.2f}"
+        )
+    else:
+        action_name = "PLACE_BID"
+        audit_note = f"crop_id={crop_id}, amount={bid_amount:.2f}"
+
+    if is_flagged:
+        audit_note += f" [AUTO-FLAGGED: {flag_reason}]"
+
+    cur.execute(
+        "INSERT INTO AuditLog (user_id, action, table_name, new_value) VALUES (%s, %s, %s, %s)",
+        (user["user_id"], action_name, "Bid", audit_note)
+    )
+
+    if lot_info:
+        base_msg = f"Combined lot bid of {lot_info['total_bid_amount']:.2f} on {lot_info['lot_group']} ({bid_amount:.2f}/unit)"
+    else:
+        base_msg = f"Bid of {bid_amount:.2f}"
+
+    if is_flagged:
+        return {
+            "message": f"{base_msg} recorded, but AUTO-FLAGGED for UNO review: {flag_reason}",
+            "is_flagged": True
+        }
+    return {"message": f"{base_msg} accepted!", "is_flagged": False}
+
+# ==========================================
 # AUTH & HEALTH
 # ==========================================
 class LoginRequest(BaseModel):
@@ -124,7 +237,7 @@ def logout(request: Request, response: Response):
     return {"message": "Logged out successfully"}
 
 # ==========================================
-# FEATURE 1, 2 & 5: Bidding, Verification Gate & Auto-Flagging
+# FEATURES 1, 2 & 5: Crops, Rules, Bids & Inspections
 # ==========================================
 class RuleRequest(BaseModel):
     crop_id: int
@@ -148,6 +261,13 @@ class InspectionRequest(BaseModel):
 class FlagUpdateRequest(BaseModel):
     is_flagged: bool
     flag_reason: str = ""
+
+class LotAssignRequest(BaseModel):
+    lot_group: str
+
+class LotBidRequest(BaseModel):
+    lot_group: str
+    total_bid_amount: float
 
 @app.get("/api/crops-with-rules")
 def get_crops_with_rules(user=Depends(get_current_user)):
@@ -215,100 +335,9 @@ def place_bid(data: BidRequest, user=Depends(get_current_user)):
     conn = get_db()
     cur = conn.cursor(dictionary=True)
     try:
-        # FEATURE 2 GATE: Block bids if crop has no verified Krishi Officer inspection
-        cur.execute(
-            "SELECT COALESCE(SUM(verified_quantity), 0) AS total_qty FROM Crop_Quality WHERE crop_id = %s",
-            (data.crop_id,)
-        )
-        ver = cur.fetchone()
-        if float(ver["total_qty"]) <= 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Bid rejected by Verification Gate: Crop has not been verified by a Krishi Officer yet!"
-            )
-
-        # FEATURE 1 RULES: Check active UNO rule, deadline, range, and increment
-        cur.execute("""
-            SELECT *,
-                   (NOW() > DATE_ADD(effective_date, INTERVAL max_bidding_duration HOUR)) AS is_expired
-            FROM Bid_Rules
-            WHERE crop_id = %s AND is_active = TRUE
-            ORDER BY rule_id DESC LIMIT 1
-        """, (data.crop_id,))
-        rule = cur.fetchone()
-        if not rule:
-            raise HTTPException(status_code=400, detail="No active UNO bidding rule found for this crop")
-
-        if rule["is_expired"]:
-            raise HTTPException(status_code=400, detail="Bid rejected: bidding deadline has passed!")
-
-        ref_price = float(rule["reference_price"])
-        min_allowed = round(ref_price * (float(rule["min_price_percent"]) / 100.0), 2)
-        max_allowed = round(ref_price * (float(rule["max_price_percent"]) / 100.0), 2)
-        min_inc = float(rule["min_bid_increment"])
-
-        if data.bid_amount < min_allowed or data.bid_amount > max_allowed:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Bid rejected by UNO rule! Allowed range: {min_allowed:.2f} to {max_allowed:.2f}"
-            )
-
-        # Get current highest bid and who placed it
-        cur.execute("""
-            SELECT bid_amount, buyer_id
-            FROM Bid
-            WHERE crop_id = %s
-            ORDER BY bid_amount DESC, bid_id DESC
-            LIMIT 1
-        """, (data.crop_id,))
-        top_bid = cur.fetchone()
-        highest = float(top_bid["bid_amount"]) if top_bid else 0.0
-        top_buyer_id = top_bid["buyer_id"] if top_bid else None
-
-        if highest > 0 and data.bid_amount < round(highest + min_inc, 2):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Bid rejected! Minimum next bid is {highest + min_inc:.2f} (highest {highest:.2f} + increment {min_inc:.2f})"
-            )
-
-        # FEATURE 5 AUTO-FLAGGING: Detect suspicious bidding patterns
-        reasons = []
-        if highest > 0 and min_inc > 0 and (data.bid_amount - highest) >= round(min_inc * 3, 2):
-            reasons.append(f"Abrupt price jump (+{data.bid_amount - highest:.2f}, >= 3x min increment)")
-        if top_buyer_id == user["user_id"]:
-            reasons.append("Consecutive self-bidding by same buyer")
-
-        cur.execute("""
-            SELECT COUNT(*) AS recent_count
-            FROM Bid
-            WHERE buyer_id = %s AND crop_id = %s
-              AND bid_time >= DATE_SUB(NOW(), INTERVAL 10 MINUTE)
-        """, (user["user_id"], data.crop_id))
-        if cur.fetchone()["recent_count"] >= 2:
-            reasons.append("Rapid bidding (3+ bids within 10 minutes)")
-
-        is_flagged = len(reasons) > 0
-        flag_reason = "; ".join(reasons) if is_flagged else None
-
-        cur.execute(
-            "INSERT INTO Bid (buyer_id, crop_id, uno_id, bid_amount, is_flagged, flag_reason) VALUES (%s, %s, %s, %s, %s, %s)",
-            (user["user_id"], data.crop_id, rule["uno_id"], data.bid_amount, is_flagged, flag_reason)
-        )
-        audit_note = f"crop_id={data.crop_id}, amount={data.bid_amount}"
-        if is_flagged:
-            audit_note += f" [AUTO-FLAGGED: {flag_reason}]"
-        cur.execute(
-            "INSERT INTO AuditLog (user_id, action, table_name, new_value) VALUES (%s, %s, %s, %s)",
-            (user["user_id"], "PLACE_BID", "Bid", audit_note)
-        )
+        result = validate_and_insert_bid(cur, user, data.crop_id, data.bid_amount)
         conn.commit()
-
-        if is_flagged:
-            return {
-                "message": f"Bid of {data.bid_amount:.2f} recorded, but AUTO-FLAGGED for UNO review: {flag_reason}",
-                "is_flagged": True
-            }
-        return {"message": f"Bid of {data.bid_amount:.2f} accepted!", "is_flagged": False}
+        return result
     finally:
         cur.close()
         conn.close()
@@ -488,6 +517,134 @@ def update_bid_flag(bid_id: int, data: FlagUpdateRequest, user=Depends(get_curre
         )
         conn.commit()
         return {"message": f"Bid #{bid_id} {'flagged' if data.is_flagged else 'cleared'} successfully."}
+    finally:
+        cur.close()
+        conn.close()
+
+# ==========================================
+# FEATURE 7 (Member 3): Crop Lot Aggregation & Combined Bidding
+# ==========================================
+@app.get("/api/lots")
+def get_aggregated_lots(user=Depends(get_current_user)):
+    conn = get_db()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("""
+            SELECT q.LOT_group AS lot_group,
+                   c.crop_id,
+                   c.crop_name,
+                   c.unit,
+                   COUNT(q.inspection_id) AS batch_count,
+                   ROUND(SUM(q.verified_quantity), 2) AS total_quantity,
+                   GROUP_CONCAT(DISTINCT q.verified_grade ORDER BY q.verified_grade SEPARATOR ', ') AS grades,
+                   r.reference_price,
+                   r.min_bid_increment,
+                   ROUND(r.reference_price * (r.min_price_percent / 100), 2) AS min_allowed_price,
+                   ROUND(r.reference_price * (r.max_price_percent / 100), 2) AS max_allowed_price,
+                   (NOW() > DATE_ADD(r.effective_date, INTERVAL r.max_bidding_duration HOUR)) AS is_expired,
+                   COALESCE((SELECT MAX(b.bid_amount) FROM Bid b WHERE b.crop_id = c.crop_id), 0) AS highest_unit_bid
+            FROM Crop_Quality q
+            JOIN Crop_Category c ON q.crop_id = c.crop_id
+            JOIN Bid_Rules r ON c.crop_id = r.crop_id AND r.is_active = TRUE
+            WHERE q.LOT_group IS NOT NULL AND TRIM(q.LOT_group) <> ''
+            GROUP BY q.LOT_group, c.crop_id, c.crop_name, c.unit,
+                     r.reference_price, r.min_bid_increment,
+                     r.min_price_percent, r.max_price_percent,
+                     r.effective_date, r.max_bidding_duration
+            ORDER BY c.crop_id, q.LOT_group
+        """)
+        lots = cur.fetchall()
+        for lot in lots:
+            qty = float(lot["total_quantity"])
+            highest = float(lot["highest_unit_bid"])
+            min_allowed = float(lot["min_allowed_price"])
+            max_allowed = float(lot["max_allowed_price"])
+            min_inc = float(lot["min_bid_increment"])
+
+            min_next_unit = round(highest + min_inc, 2) if highest > 0 else min_allowed
+            lot["min_next_unit_bid"] = min_next_unit
+            lot["min_next_total_bid"] = round(min_next_unit * qty, 2)
+            lot["max_total_bid"] = round(max_allowed * qty, 2)
+            lot["current_lot_value"] = round((highest if highest > 0 else float(lot["reference_price"])) * qty, 2)
+        return lots
+    finally:
+        cur.close()
+        conn.close()
+
+@app.patch("/api/inspections/{inspection_id}/lot")
+def assign_inspection_lot(inspection_id: int, data: LotAssignRequest, user=Depends(get_current_user)):
+    if user["role"] not in ("Krishi Officer", "UNO"):
+        raise HTTPException(status_code=403, detail="Only Krishi Officer or UNO can assign lot groups")
+
+    new_lot = data.lot_group.strip()
+    if not new_lot:
+        raise HTTPException(status_code=400, detail="LOT group name cannot be empty")
+
+    conn = get_db()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT inspection_id, crop_id, LOT_group FROM Crop_Quality WHERE inspection_id = %s", (inspection_id,))
+        existing = cur.fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Inspection record not found")
+
+        # Prevent mixing different crops into the same LOT_group
+        cur.execute(
+            "SELECT DISTINCT crop_id FROM Crop_Quality WHERE LOT_group = %s AND crop_id <> %s",
+            (new_lot, existing["crop_id"])
+        )
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail=f"LOT '{new_lot}' already belongs to a different crop!")
+
+        cur.execute("UPDATE Crop_Quality SET LOT_group = %s WHERE inspection_id = %s", (new_lot, inspection_id))
+        cur.execute(
+            "INSERT INTO AuditLog (user_id, action, table_name, old_value, new_value) VALUES (%s, %s, %s, %s, %s)",
+            (user["user_id"], "ASSIGN_LOT", "Crop_Quality",
+             f"inspection_id={inspection_id}, lot={existing['LOT_group']}",
+             f"inspection_id={inspection_id}, lot={new_lot}")
+        )
+        conn.commit()
+        return {"message": f"Batch #{inspection_id} assigned to {new_lot}."}
+    finally:
+        cur.close()
+        conn.close()
+
+@app.post("/api/lots/bid")
+def place_combined_lot_bid(data: LotBidRequest, user=Depends(get_current_user)):
+    if user["role"] != "Buyer":
+        raise HTTPException(status_code=403, detail="Only Buyers can place combined lot bids")
+    if data.total_bid_amount <= 0:
+        raise HTTPException(status_code=400, detail="Total combined bid must be positive")
+
+    conn = get_db()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("""
+            SELECT crop_id, ROUND(SUM(verified_quantity), 2) AS total_qty
+            FROM Crop_Quality
+            WHERE LOT_group = %s
+            GROUP BY crop_id
+        """, (data.lot_group,))
+        lot = cur.fetchone()
+        if not lot or float(lot["total_qty"]) <= 0:
+            raise HTTPException(status_code=404, detail="Aggregated lot not found")
+
+        total_qty = float(lot["total_qty"])
+        unit_bid = round(data.total_bid_amount / total_qty, 2)
+
+        result = validate_and_insert_bid(
+            cur,
+            user,
+            lot["crop_id"],
+            unit_bid,
+            lot_info={
+                "lot_group": data.lot_group,
+                "total_qty": total_qty,
+                "total_bid_amount": data.total_bid_amount
+            }
+        )
+        conn.commit()
+        return result
     finally:
         cur.close()
         conn.close()
